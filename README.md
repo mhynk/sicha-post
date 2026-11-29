@@ -52,7 +52,27 @@ So in Sicha Post, the magpie carries letters from home across time zones, and th
 
 ### v1.0 (Dec 2026)
 
-- [ ] Email magic-link login (no passwords)
+- [ ] Personal invite links instead of login: the link is your key
 - [ ] Create a capsule and share an invite link
 - [ ] Join with name, email, and auto-detected time zone
-- [ ] Write letters to everyone or to one friend, with up
+- [ ] Write letters to everyone or to one friend, with up to 3 photos
+- [ ] Letters stay sealed: you only see your own until the capsule opens
+- [ ] Per-member unlock at local midnight, with an email notification
+- [ ] "Opened first in Seoul" notice for members still waiting
+- [ ] Magpie illustrations for waiting, departure, and arrival
+
+### Planned (v1.1, Jan 2027)
+
+- Replies and reactions on opened letters
+- "Start next year's capsule" with the same group
+- Birthday and graduation capsules with custom dates
+- Magpie flight map and an 오작교 (magpie bridge) ending
+
+## Tech stack
+
+| Layer | Tools |
+| --- | --- |
+| Frontend | React, TypeScript, Vite |
+| Backend | Python, FastAPI |
+| Database | PostgreSQL with hand-written SQL (psycopg) |
+| Hosting | Vercel
