@@ -9,7 +9,7 @@ from psycopg.rows import dict_row
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 load_dotenv()
 DATABASE_URL = os.environ["DATABASE_URL"]
@@ -92,6 +92,16 @@ class CapsuleCreate(BaseModel):
             raise ValueError("unlock_local에는 시간대를 붙이지 마세요 (예: 2027-01-01T00:00:00)")
         return v
 
+    # field_validator는 필드 하나만 볼 수 있어서, 두 필드(unlock_local, creator.timezone)가
+    # 다 필요한 검사는 모델 전체가 만들어진 뒤(mode="after")에 한다.
+    @model_validator(mode="after")
+    def must_be_future(self) -> "CapsuleCreate":
+        tz = ZoneInfo(self.creator.timezone)
+        now_local = datetime.now(tz).replace(tzinfo=None)   # 그 사람 벽시계의 "지금"
+        if self.unlock_local <= now_local:
+            raise ValueError("개봉 시각이 이미 지났어요")
+        return self
+
 
 # ---------- DB 도우미 ----------
 
@@ -122,7 +132,10 @@ def add_member(
 ) -> tuple[str, datetime] | None:
     """캡슐에 멤버를 추가하고 (개인 토큰 원문, 개봉 시각)을 돌려준다.
 
-    이미 멤버면 UNIQUE (capsule_id, user_id) 충돌 → DO NOTHING → 0행 → None.
+    추가하지 못하면 None. 이유는 세 가지:
+    - 이미 멤버: UNIQUE (capsule_id, user_id) 충돌 → DO NOTHING → 0행
+    - 봉인됨: NOT EXISTS 조건이 거짓 → SELECT가 0행 → INSERT할 것이 없음
+    - 이 사람 시간대로는 개봉 시각이 이미 지남: 마지막 조건이 거짓 → 0행
     """
     member_token = new_token()
     # unlock_local(벽시계) AT TIME ZONE '그 사람 시간대' → 실제 개봉 순간(UTC)
@@ -133,10 +146,21 @@ def add_member(
         SELECT id, %s, %s, unlock_local AT TIME ZONE %s, %s
         FROM capsules
         WHERE id = %s
+          -- 봉인 전일 때만: 개봉 시각이 이미 지난 멤버가 하나도 없어야 함.
+          -- 확인과 추가가 쿼리 하나라서 그 사이에 틈이 없다.
+          AND NOT EXISTS (
+              SELECT 1
+              FROM capsule_members
+              WHERE capsule_id = %s
+                AND unlock_at_utc <= now()
+          )
+          -- 새 멤버 자신의 개봉 시각도 미래여야 함.
+          -- (자정이 먼저 오는 시간대로 참여해서 바로 편지를 읽거나, 캡슐을 일찍 봉인시키는 것 방지)
+          AND (unlock_local AT TIME ZONE %s) > now()
         ON CONFLICT (capsule_id, user_id) DO NOTHING
         RETURNING unlock_at_utc
         """,
-        (user_id, tz, tz, hash_token(member_token), capsule_id),
+        (user_id, tz, tz, hash_token(member_token), capsule_id, capsule_id, tz),
     ).fetchone()
     if row is None:
         return None
@@ -220,17 +244,27 @@ def get_invite(invite_token: str):
 def join_capsule(invite_token: str, person: PersonIn):
     with psycopg.connect(DATABASE_URL) as conn:
         c = find_capsule_by_invite(conn, invite_token)
-        if c["is_sealed"]:
-            raise HTTPException(status_code=409, detail="이미 봉인된 캡슐이에요")
-
         user_id = get_or_create_user(conn, person)
         result = add_member(conn, c["id"], user_id, person.timezone)
+
         if result is None:
-            # 개인 링크를 다시 발급하지 않음: 이메일만 알면 남의 링크를 받아갈 수 있게 되므로.
-            # HTTPException은 예외라서 with 블록이 ROLLBACK 한다.
+            # 왜 실패했는지 구분: 이미 멤버인가, 봉인됐나.
+            # HTTPException은 예외라서 with 블록이 ROLLBACK 한다 (새로 만든 user도 취소).
+            already = conn.execute(
+                "SELECT 1 FROM capsule_members WHERE capsule_id = %s AND user_id = %s",
+                (c["id"], user_id),
+            ).fetchone()
+            if already:
+                # 개인 링크를 다시 발급하지 않음: 이메일만 알면 남의 링크를 받아갈 수 있게 되므로.
+                raise HTTPException(
+                    status_code=409,
+                    detail="이미 참여한 이메일이에요. 처음 받은 개인 링크를 사용해 주세요",
+                )
+            if c["is_sealed"]:
+                raise HTTPException(status_code=409, detail="이미 봉인된 캡슐이에요")
             raise HTTPException(
                 status_code=409,
-                detail="이미 참여한 이메일이에요. 처음 받은 개인 링크를 사용해 주세요",
+                detail="선택한 시간대에서는 개봉 시각이 이미 지났어요. 시간대를 확인해 주세요",
             )
         member_token, unlock_at_utc = result
 
