@@ -273,3 +273,181 @@ def join_capsule(invite_token: str, person: PersonIn):
         "member_token": member_token,   # /m/<member_token> (다시 볼 수 없음!)
         "unlock_at_utc": utc_iso(unlock_at_utc),
     }
+
+
+# ---------- 내 캡슐 (/m/{token}) ----------
+
+def find_me(conn: psycopg.Connection, member_token: str) -> dict:
+    """개인 토큰으로 '나'(멤버)와 캡슐 정보를 찾는다. 없으면 404."""
+    row = conn.cursor(row_factory=dict_row).execute(
+        """
+        SELECT m.id              AS member_id,
+               m.capsule_id,
+               u.name,
+               m.timezone,
+               m.unlock_at_utc,
+               m.unlock_at_utc <= now() AS is_open,
+               c.title,
+               c.unlock_local,
+               -- 봉인 = 멤버 중 누구든 개봉 시각이 지남
+               (SELECT min(unlock_at_utc) FROM capsule_members WHERE capsule_id = c.id)
+                                 AS sealed_at_utc,
+               EXISTS (
+                   SELECT 1 FROM capsule_members
+                   WHERE capsule_id = c.id AND unlock_at_utc <= now()
+               )                 AS is_sealed
+        FROM capsule_members m
+        JOIN users u    ON u.id = m.user_id
+        JOIN capsules c ON c.id = m.capsule_id
+        WHERE m.access_token_hash = %s
+        """,
+        (hash_token(member_token),),   # DB에는 해시만 있으니 해시로 찾는다
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="개인 링크를 찾을 수 없어요")
+    return row
+
+
+@app.get("/m/{member_token}")
+def get_my_capsule(member_token: str):
+    with psycopg.connect(DATABASE_URL, row_factory=dict_row) as conn:
+        me = find_me(conn, member_token)
+        params = {"capsule_id": me["capsule_id"], "me": me["member_id"], "is_open": me["is_open"]}
+
+        members = conn.execute(
+            """
+            SELECT m.id AS member_id, u.name, m.timezone, m.unlock_at_utc
+            FROM capsule_members m
+            JOIN users u ON u.id = m.user_id
+            WHERE m.capsule_id = %(capsule_id)s
+            ORDER BY m.unlock_at_utc, m.id      -- 먼저 열리는 사람부터
+            """,
+            params,
+        ).fetchall()
+
+        # 봉인은 서버에서: 개봉 전에는 남의 편지 내용을 쿼리 결과에 아예 포함하지 않는다.
+        letters = conn.execute(
+            """
+            SELECT l.id,
+                   l.author_member_id, au.name AS author_name,
+                   l.to_member_id,     tu.name AS to_name,     -- 모두에게면 NULL
+                   l.body,
+                   l.created_at
+            FROM letters l
+            JOIN capsule_members am ON am.id = l.author_member_id
+            JOIN users au           ON au.id = am.user_id
+            LEFT JOIN capsule_members tm ON tm.id = l.to_member_id
+            LEFT JOIN users tu           ON tu.id = tm.user_id
+            WHERE l.capsule_id = %(capsule_id)s
+              AND (
+                    -- 내가 쓴 편지: 언제나. 단, 나에게 쓴 편지는 개봉 전엔 나도 못 봄.
+                    -- (!= 는 to_member_id가 NULL이면 NULL이 돼서 '모두에게' 편지까지 사라짐
+                    --  → NULL에 안전한 IS DISTINCT FROM 사용)
+                    (l.author_member_id = %(me)s AND l.to_member_id IS DISTINCT FROM %(me)s)
+                 OR (%(is_open)s AND (                    -- 개봉 후에만:
+                        l.to_member_id IS NULL            --   모두에게
+                     OR l.to_member_id = %(me)s           --   나에게 (내가 나에게 쓴 것 포함)
+                     OR l.author_member_id = %(me)s       --   내가 쓴 것 전부
+                    ))
+              )
+            ORDER BY l.created_at, l.id
+            """,
+            params,
+        ).fetchall()
+
+        # 개봉 전: 까치가 맡고 있는 내 몫
+        #   = 나에게 온 편지 (내가 나에게 쓴 것 포함) + 남이 모두에게 쓴 편지
+        waiting_count = 0
+        if not me["is_open"]:
+            waiting_count = conn.execute(
+                """
+                SELECT count(*) AS n
+                FROM letters
+                WHERE capsule_id = %(capsule_id)s
+                  AND (
+                        to_member_id = %(me)s
+                     OR (to_member_id IS NULL AND author_member_id != %(me)s)
+                  )
+                """,
+                params,
+            ).fetchone()["n"]
+
+    return {
+        "capsule": {
+            "title": me["title"],
+            "unlock_local": me["unlock_local"].isoformat(),
+            "sealed_at_utc": utc_iso(me["sealed_at_utc"]),
+            "is_sealed": me["is_sealed"],
+        },
+        "me": {
+            "member_id": me["member_id"],
+            "name": me["name"],
+            "timezone": me["timezone"],
+            "unlock_at_utc": utc_iso(me["unlock_at_utc"]),
+            "is_open": me["is_open"],
+        },
+        "members": [
+            {**m, "unlock_at_utc": utc_iso(m["unlock_at_utc"])} for m in members
+        ],
+        "letters": [
+            {**l, "created_at": utc_iso(l["created_at"])} for l in letters
+        ],
+        "waiting_count": waiting_count,
+    }
+
+
+class LetterIn(BaseModel):
+    body: str = Field(min_length=1, max_length=5000)
+    to_member_id: int | None = None   # None = 모두에게
+
+    @field_validator("body")
+    @classmethod
+    def not_blank(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("편지 내용을 입력해 주세요")
+        return v
+
+
+@app.post("/m/{member_token}/letters", status_code=201)
+def write_letter(member_token: str, letter: LetterIn):
+    with psycopg.connect(DATABASE_URL, row_factory=dict_row) as conn:
+        me = find_me(conn, member_token)
+        params = {
+            "capsule_id": me["capsule_id"],
+            "me": me["member_id"],
+            "to": letter.to_member_id,
+            "body": letter.body,
+        }
+
+        # 받는 사람이 같은 캡슐 멤버인지 먼저 확인 (나 자신도 허용).
+        # DB의 복합 외래키는 최후의 안전망으로 그대로 둔다.
+        if letter.to_member_id is not None:
+            same_capsule = conn.execute(
+                "SELECT 1 FROM capsule_members WHERE id = %(to)s AND capsule_id = %(capsule_id)s",
+                params,
+            ).fetchone()
+            if same_capsule is None:
+                raise HTTPException(status_code=400, detail="받는 사람을 찾을 수 없어요")
+
+        # 봉인 전일 때만 INSERT: 확인과 추가가 쿼리 하나.
+        # FROM 없는 SELECT는 조건이 참이면 1행, 거짓이면 0행.
+        # ::bigint, ::text — 값의 타입을 DB에 알려줌 (None만 넘기면 타입을 추측하지 못할 수 있음)
+        row = conn.execute(
+            """
+            INSERT INTO letters (capsule_id, author_member_id, to_member_id, body)
+            SELECT %(capsule_id)s::bigint, %(me)s::bigint, %(to)s::bigint, %(body)s::text
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM capsule_members
+                WHERE capsule_id = %(capsule_id)s
+                  AND unlock_at_utc <= now()
+            )
+            RETURNING id, created_at
+            """,
+            params,
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=409, detail="이미 봉인된 캡슐이라 편지를 쓸 수 없어요")
+
+    return {"letter_id": row["id"], "created_at": utc_iso(row["created_at"])}
